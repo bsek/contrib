@@ -1,6 +1,6 @@
-diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/Cargo.toml polling-3.11.0/Cargo.toml
---- polling-3.11.0.orig/Cargo.toml	2026-10-04 08:51:59
-+++ polling-3.11.0/Cargo.toml	2026-10-03 11:22:47
+diff -ruN -x .cargo-ok -x .git -x target -x *.orig polling-3.11.0.orig/Cargo.toml polling-3.11.0/Cargo.toml
+--- polling-3.11.0.orig/Cargo.toml	1970-01-01 01:00:01
++++ polling-3.11.0/Cargo.toml	2026-12-22 16:11:10
 @@ -123,7 +123,7 @@
  [target.'cfg(all(unix, not(target_os="vita")))'.dev-dependencies.signal-hook]
  version = "0.3.17"
@@ -16,24 +16,75 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/Cargo.toml polling-
      "cfg(polling_test_epoll_pipe)",
 +    'cfg(target_os, values("aros"))',
  ]
-diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/aros.rs polling-3.11.0/src/aros.rs
+diff -ruN -x .cargo-ok -x .git -x target -x *.orig polling-3.11.0.orig/src/aros.rs polling-3.11.0/src/aros.rs
 --- polling-3.11.0.orig/src/aros.rs	1970-01-01 01:00:00
-+++ polling-3.11.0/src/aros.rs	2026-10-03 11:21:13
-@@ -0,0 +1,187 @@
-+//! Event queue for AROS.
++++ polling-3.11.0/src/aros.rs	2026-12-28 20:16:30
+@@ -0,0 +1,389 @@
++//! Socket polling and event queue for AROS.
 +//!
-+//! AROS has no `poll()`, so file descriptors cannot be watched. Instead the
-+//! threads that do the I/O post readiness themselves, see
++//! Sockets are waited for with std's `poll_signals()` (`WaitSelect()` with an
++//! exec signal as the wake-up). Other descriptors cannot be watched; the
++//! threads that do such I/O post readiness themselves, see
 +//! [`PollerArosExt`](crate::os::aros::PollerArosExt).
 +
++use std::collections::HashMap;
++use std::ffi::{c_int, c_short, c_uint, c_void};
 +use std::io;
-+use std::os::unix::io::{BorrowedFd, RawFd};
++use std::os::unix::io::{AsRawFd, BorrowedFd, RawFd};
 +use std::sync::{Condvar, Mutex};
 +use std::time::Instant;
 +
 +use crate::{Event, PollMode};
 +
-+/// Interface to the posted event queue.
++const POLLIN: c_short = 0x0001;
++const POLLPRI: c_short = 0x0002;
++const POLLOUT: c_short = 0x0004;
++const POLLERR: c_short = 0x0008;
++const POLLHUP: c_short = 0x0010;
++
++const SOL_SOCKET: c_int = 0xffff;
++const SO_TYPE: c_int = 0x1008;
++
++#[repr(C)]
++struct PollFd {
++    fd: c_int,
++    events: c_short,
++    revents: c_short,
++}
++
++extern "C" {
++    static SysBase: *mut c_void;
++    // Both are defined by the Rust standard library's libc.
++    fn poll_signals(fds: *mut PollFd, nfds: c_uint, timeout: c_int, sigmask: *mut u32) -> c_int;
++    fn getsockopt(
++        fd: c_int,
++        level: c_int,
++        name: c_int,
++        value: *mut c_void,
++        len: *mut u32,
++    ) -> c_int;
++}
++
++/// Calls exec function `lvo` with the base as the last argument.
++macro_rules! exec {
++    ($lvo:expr, fn($($ty:ty),*) -> $ret:ty, $($arg:expr),*) => {{
++        let base = SysBase;
++        let f: unsafe extern "C" fn($($ty,)* *mut c_void) -> $ret =
++            std::mem::transmute(*(base as *const *const c_void).offset(-$lvo));
++        f($($arg,)* base)
++    }};
++}
++
++thread_local! {
++    // This thread's wake-up signal (0 if none was free).
++    static SIGNAL: u32 = unsafe {
++        // AllocSignal(-1), LVO 55
++        let bit = exec!(55, fn(i32) -> i8, -1);
++        if bit < 0 { 0 } else { 1 << bit }
++    };
++}
++
++/// Interface to `poll_signals()` and the posted event queue.
 +#[derive(Debug)]
 +pub struct Poller {
 +    state: Mutex<State>,
@@ -44,13 +95,27 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/aros.rs polling
 +struct State {
 +    queue: Vec<Event>,
 +    notified: bool,
++    sockets: HashMap<RawFd, (Event, PollMode)>,
++    /// The task inside `poll_signals()` and its signal.
++    waiter: Option<(usize, u32)>,
++    /// Counts the calls of `poll_signals()`.
++    polls: usize,
 +}
 +
-+fn unsupported() -> io::Error {
-+    io::Error::new(
-+        io::ErrorKind::Unsupported,
-+        "AROS cannot poll file descriptors; post events instead",
-+    )
++impl State {
++    /// Makes the waiting thread look at the state again.
++    fn wake(&self) {
++        if let Some((task, mask)) = self.waiter {
++            // Signal(), LVO 54
++            unsafe { exec!(54, fn(usize, u32) -> (), task, mask) };
++        }
++    }
++}
++
++fn is_socket(fd: RawFd) -> bool {
++    let mut ty: c_int = 0;
++    let mut len = std::mem::size_of::<c_int>() as u32;
++    unsafe { getsockopt(fd, SOL_SOCKET, SO_TYPE, &mut ty as *mut c_int as *mut c_void, &mut len) == 0 }
 +}
 +
 +impl Poller {
@@ -72,35 +137,127 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/aros.rs polling
 +        false
 +    }
 +
-+    /// Adds a file descriptor.
-+    pub fn add(&self, _fd: RawFd, _ev: Event, _mode: PollMode) -> io::Result<()> {
-+        Err(unsupported())
++    /// Adds a socket.
++    pub fn add(&self, fd: RawFd, ev: Event, mode: PollMode) -> io::Result<()> {
++        check_mode(mode)?;
++        if !is_socket(fd) {
++            return Err(io::Error::new(
++                io::ErrorKind::Unsupported,
++                "AROS can only poll sockets; post events for other descriptors",
++            ));
++        }
++        let mut state = self.state.lock().unwrap();
++        if state.sockets.contains_key(&fd) {
++            return Err(io::ErrorKind::AlreadyExists.into());
++        }
++        state.sockets.insert(fd, (ev, mode));
++        self.changed(&state);
++        Ok(())
 +    }
 +
-+    /// Modifies an existing file descriptor.
-+    pub fn modify(&self, _fd: BorrowedFd<'_>, _ev: Event, _mode: PollMode) -> io::Result<()> {
-+        Err(unsupported())
++    /// Modifies an existing socket.
++    pub fn modify(&self, fd: BorrowedFd<'_>, ev: Event, mode: PollMode) -> io::Result<()> {
++        check_mode(mode)?;
++        let mut state = self.state.lock().unwrap();
++        let entry = state.sockets.get_mut(&fd.as_raw_fd()).ok_or(io::ErrorKind::NotFound)?;
++        *entry = (ev, mode);
++        self.changed(&state);
++        Ok(())
 +    }
 +
-+    /// Deletes a file descriptor.
-+    pub fn delete(&self, _fd: BorrowedFd<'_>) -> io::Result<()> {
-+        Err(unsupported())
++    /// Deletes a socket.
++    pub fn delete(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
++        let mut state = self.state.lock().unwrap();
++        state.sockets.remove(&fd.as_raw_fd()).ok_or(io::ErrorKind::NotFound)?;
++        self.changed(&state);
++        // The caller may close the socket next: no poll may still use it.
++        let polls = state.polls;
++        while state.waiter.is_some() && state.polls == polls {
++            state = self.cond.wait(state).unwrap();
++        }
++        Ok(())
 +    }
 +
-+    /// Waits for posted events or a notification, until the deadline.
++    /// Wakes the waiting thread, wherever it waits.
++    fn changed(&self, state: &State) {
++        state.wake();
++        self.cond.notify_all();
++    }
++
++    /// Waits for socket events, posted events or a notification, until the
++    /// deadline.
 +    pub fn wait_deadline(&self, events: &mut Events, deadline: Option<Instant>) -> io::Result<()> {
 +        let mut state = self.state.lock().unwrap();
 +
-+        while state.queue.is_empty() && !state.notified {
-+            match deadline {
-+                None => state = self.cond.wait(state).unwrap(),
-+                Some(deadline) => {
-+                    let now = Instant::now();
-+                    if now >= deadline {
-+                        break;
++        loop {
++            let mut fds: Vec<PollFd> = state
++                .sockets
++                .iter()
++                .filter_map(|(&fd, (ev, _))| {
++                    let events = interest(ev);
++                    (events != 0).then_some(PollFd { fd, events, revents: 0 })
++                })
++                .collect();
++            let ready = !state.queue.is_empty() || state.notified;
++            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
++
++            if !fds.is_empty() {
++                // In milliseconds, rounded up; -1 for no limit.
++                let mut timeout = match left {
++                    _ if ready => 0,
++                    None => -1,
++                    Some(left) => {
++                        left.as_nanos().div_ceil(1_000_000).min(c_int::MAX as u128) as c_int
 +                    }
-+                    state = self.cond.wait_timeout(state, deadline - now).unwrap().0;
++                };
++                let mask = SIGNAL.with(|s| *s);
++                if mask == 0 && !(0..=10).contains(&timeout) {
++                    // Nothing can wake this thread: look again soon.
++                    timeout = 10;
 +                }
++                // FindTask(NULL), LVO 49
++                let task = unsafe { exec!(49, fn(*const u8) -> usize, std::ptr::null()) };
++                state.waiter = Some((task, mask));
++                drop(state);
++
++                let mut sigs = mask;
++                let res = unsafe {
++                    poll_signals(fds.as_mut_ptr(), fds.len() as c_uint, timeout, &mut sigs)
++                };
++                let err = io::Error::last_os_error();
++
++                state = self.state.lock().unwrap();
++                state.waiter = None;
++                state.polls = state.polls.wrapping_add(1);
++                self.cond.notify_all();
++
++                if res < 0 && err.kind() != io::ErrorKind::Interrupted {
++                    return Err(err);
++                }
++                for fd in fds.iter().filter(|fd| res > 0 && fd.revents != 0) {
++                    // The socket may have been changed or deleted meanwhile.
++                    let Some((ev, mode)) = state.sockets.get_mut(&fd.fd) else { continue };
++                    if interest(ev) & fd.events == 0 {
++                        continue;
++                    }
++                    events.inner.push(event(ev, fd.revents));
++                    if *mode == PollMode::Oneshot {
++                        *ev = Event::none(ev.key);
++                    }
++                }
++            } else if !ready {
++                state = match left {
++                    None => self.cond.wait(state).unwrap(),
++                    Some(left) => self.cond.wait_timeout(state, left).unwrap().0,
++                };
++            }
++
++            if !events.inner.is_empty()
++                || !state.queue.is_empty()
++                || state.notified
++                || deadline.is_some_and(|d| Instant::now() >= d)
++            {
++                break;
 +            }
 +        }
 +
@@ -112,16 +269,59 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/aros.rs polling
 +
 +    /// Sends a notification to wake up the current or next `wait()` call.
 +    pub fn notify(&self) -> io::Result<()> {
-+        self.state.lock().unwrap().notified = true;
-+        self.cond.notify_all();
++        let mut state = self.state.lock().unwrap();
++        state.notified = true;
++        self.changed(&state);
 +        Ok(())
 +    }
 +
 +    /// Queues an event and wakes up the current or next `wait()` call.
 +    pub fn post(&self, ev: Event) -> io::Result<()> {
-+        self.state.lock().unwrap().queue.push(ev);
-+        self.cond.notify_all();
++        let mut state = self.state.lock().unwrap();
++        state.queue.push(ev);
++        self.changed(&state);
 +        Ok(())
++    }
++}
++
++fn check_mode(mode: PollMode) -> io::Result<()> {
++    match mode {
++        PollMode::Oneshot | PollMode::Level => Ok(()),
++        _ => Err(io::Error::new(
++            io::ErrorKind::Unsupported,
++            "edge-triggered polling is not supported on AROS",
++        )),
++    }
++}
++
++/// The poll flags for what `ev` asks for.
++fn interest(ev: &Event) -> c_short {
++    let mut flags = 0;
++    if ev.readable {
++        flags |= POLLIN;
++    }
++    if ev.writable {
++        flags |= POLLOUT;
++    }
++    if ev.extra.pri {
++        flags |= POLLPRI;
++    }
++    flags
++}
++
++/// The event for what happened on a socket. An error or a hang-up makes it
++/// ready for whatever was asked.
++fn event(asked: &Event, revents: c_short) -> Event {
++    let failed = revents & (POLLERR | POLLHUP) != 0;
++    Event {
++        key: asked.key,
++        readable: asked.readable && (failed || revents & POLLIN != 0),
++        writable: asked.writable && (failed || revents & POLLOUT != 0),
++        extra: EventExtra {
++            hup: revents & POLLHUP != 0,
++            pri: revents & POLLPRI != 0,
++            err: revents & POLLERR != 0,
++        },
 +    }
 +}
 +
@@ -159,6 +359,7 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/aros.rs polling
 +pub struct EventExtra {
 +    hup: bool,
 +    pri: bool,
++    err: bool,
 +}
 +
 +impl EventExtra {
@@ -168,6 +369,7 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/aros.rs polling
 +        Self {
 +            hup: false,
 +            pri: false,
++            err: false,
 +        }
 +    }
 +
@@ -195,21 +397,21 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/aros.rs polling
 +        self.pri
 +    }
 +
-+    /// Posted events carry no connection state.
++    /// Did the connection fail?
 +    #[inline]
 +    pub fn is_connect_failed(&self) -> Option<bool> {
-+        None
++        Some(self.err && self.hup)
 +    }
 +
-+    /// Posted events carry no error state.
++    /// Is this an error event?
 +    #[inline]
 +    pub fn is_err(&self) -> Option<bool> {
-+        None
++        Some(self.err)
 +    }
 +}
-diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/lib.rs polling-3.11.0/src/lib.rs
---- polling-3.11.0.orig/src/lib.rs	2026-10-04 08:51:59
-+++ polling-3.11.0/src/lib.rs	2026-10-03 11:22:02
+diff -ruN -x .cargo-ok -x .git -x target -x *.orig polling-3.11.0.orig/src/lib.rs polling-3.11.0/src/lib.rs
+--- polling-3.11.0.orig/src/lib.rs	2006-07-24 03:21:28
++++ polling-3.11.0/src/lib.rs	2026-12-22 16:11:10
 @@ -102,6 +102,9 @@
      ))] {
          mod kqueue;
@@ -220,9 +422,9 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/lib.rs polling-
      } else if #[cfg(any(
          target_os = "vxworks",
          target_os = "hermit",
-diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/os/aros.rs polling-3.11.0/src/os/aros.rs
+diff -ruN -x .cargo-ok -x .git -x target -x *.orig polling-3.11.0.orig/src/os/aros.rs polling-3.11.0/src/os/aros.rs
 --- polling-3.11.0.orig/src/os/aros.rs	1970-01-01 01:00:00
-+++ polling-3.11.0/src/os/aros.rs	2026-10-03 11:21:13
++++ polling-3.11.0/src/os/aros.rs	2026-12-22 16:11:10
 @@ -0,0 +1,23 @@
 +//! Functionality that is only available on AROS.
 +
@@ -247,9 +449,9 @@ diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/os/aros.rs poll
 +        self.poller.post(event)
 +    }
 +}
-diff -ruN -x .cargo-ok -x .git -x target polling-3.11.0.orig/src/os.rs polling-3.11.0/src/os.rs
---- polling-3.11.0.orig/src/os.rs	2026-10-04 08:51:59
-+++ polling-3.11.0/src/os.rs	2026-10-03 11:21:13
+diff -ruN -x .cargo-ok -x .git -x target -x *.orig polling-3.11.0.orig/src/os.rs polling-3.11.0/src/os.rs
+--- polling-3.11.0.orig/src/os.rs	2006-07-24 03:21:28
++++ polling-3.11.0/src/os.rs	2026-12-22 16:11:10
 @@ -15,6 +15,9 @@
  #[cfg(target_os = "windows")]
  pub mod iocp;
